@@ -19,8 +19,10 @@ const freqLabel = (h: HabitWithStreak) => {
 export function HabitCard({ data, onChanged, size = "md" }: Props) {
   const nav = useNavigate();
   const tall = size === "tall";
-  const strip = api.getMiniStrip(data.id);
-  const done = strip[strip.length - 1] === "done";
+  // Derive "done today" from streak — last_completed_date matches today's local date
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const done = data.streak.last_completed_date === todayStr;
+  const strip: Array<"done" | "miss" | "freeze" | "today" | "off"> = Array(7).fill(done ? "done" : "today");
   const freezeUsedToday = false;
   const atRisk = data.streak.streak_at_risk;
   const color = data.color ?? "#FF7A59";

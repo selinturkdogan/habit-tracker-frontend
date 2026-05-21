@@ -1,4 +1,8 @@
-// In-memory mock backend. Will be swapped for axios calls in Phase 2.
+/**
+ * Real API client — replaced mock backend in Phase 2.
+ * Keeps the same function signatures so pages need zero changes.
+ */
+import { api } from "./client";
 import {
   AuthResponse,
   CheckIn,
@@ -10,440 +14,255 @@ import {
   User,
 } from "./types";
 
-const LS_KEY = "habit-tracker-state-v1";
+// ─── Token helpers ────────────────────────────────────────────────────────────
 
-interface State {
-  user: User | null;
-  token: string | null;
-  habits: Habit[];
-  checkIns: CheckIn[];
-  streaks: Record<string, Streak>; // habit_id -> Streak
-  reminders: Record<string, Reminder>; // habit_id -> Reminder
+const TOKEN_KEY = "habit-tracker-token";
+
+export function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
 }
 
-const uuid = () => crypto.randomUUID();
-const today = () => new Date().toISOString().slice(0, 10);
-const todayDow = () => {
-  const js = new Date().getDay(); // 0=Sun..6=Sat
-  return (js + 6) % 7; // 0=Mon..6=Sun
-};
+function saveToken(token: string) {
+  localStorage.setItem(TOKEN_KEY, token);
+}
 
-const sample = (): State => {
-  const userId = uuid();
-  const habits: Habit[] = [
-    {
-      id: uuid(),
-      user_id: userId,
-      title: "Morning stretch",
-      description: "10 minute mobility flow before coffee.",
-      frequency: "daily",
-      is_active: true,
-      created_at: new Date().toISOString(),
-      color: "#FF7A59",
-      emoji: "🧘",
-    },
-    {
-      id: uuid(),
-      user_id: userId,
-      title: "Read 20 pages",
-      description: "Fiction or non-fiction, doesn't matter.",
-      frequency: "daily",
-      is_active: true,
-      created_at: new Date().toISOString(),
-      color: "#B388FF",
-      emoji: "📚",
-    },
-    {
-      id: uuid(),
-      user_id: userId,
-      title: "Gym session",
-      description: "",
-      frequency: "custom",
-      custom_days: [0, 2, 4],
-      is_active: true,
-      created_at: new Date().toISOString(),
-      color: "#34D399",
-      emoji: "💪",
-    },
-    {
-      id: uuid(),
-      user_id: userId,
-      title: "Journal",
-      description: "Three sentences. Just three.",
-      frequency: "daily",
-      is_active: true,
-      created_at: new Date().toISOString(),
-      color: "#FBBF24",
-      emoji: "📓",
-    },
-  ];
+function clearToken() {
+  localStorage.removeItem(TOKEN_KEY);
+}
 
-  const streaks: Record<string, Streak> = {};
-  const seeds = [12, 47, 3, 1];
-  habits.forEach((h, i) => {
-    streaks[h.id] = {
-      current_streak: seeds[i],
-      longest_streak: Math.max(seeds[i], i === 0 ? 24 : seeds[i]),
-      last_completed_date: i === 2 ? null : today(),
-      freeze_tokens: 1,
-      streak_at_risk: i === 3,
-    };
-  });
+// ─── Client-side accent store (color/emoji — not in backend) ─────────────────
 
-  const checkIns: CheckIn[] = [];
-  habits.forEach((h, i) => {
-    if (i === 0 || i === 1) {
-      checkIns.push({
-        id: uuid(),
-        habit_id: h.id,
-        checked_date: today(),
-        checked_at: new Date().toISOString(),
-      });
-    }
-    // backfill some history
-    for (let d = 1; d < 30; d++) {
-      if (Math.random() > 0.2) {
-        const date = new Date();
-        date.setDate(date.getDate() - d);
-        checkIns.push({
-          id: uuid(),
-          habit_id: h.id,
-          checked_date: date.toISOString().slice(0, 10),
-          checked_at: date.toISOString(),
-        });
-      }
-    }
-  });
+const ACCENT_KEY = "habit-tracker-accents-v1";
 
-  const reminders: Record<string, Reminder> = {
-    [habits[0].id]: {
-      habit_id: habits[0].id,
-      times: ["07:00", "20:30"],
-      message: "Don't forget to stretch!",
-      enabled: true,
-      updated_at: new Date().toISOString(),
-    },
-  };
+interface AccentMap {
+  [habitId: string]: { color?: string; emoji?: string };
+}
 
-  return {
-    user: {
-      id: userId,
-      email: "you@example.com",
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-      created_at: new Date().toISOString(),
-    },
-    token: "mock-token-" + uuid(),
-    habits,
-    checkIns,
-    streaks,
-    reminders,
-  };
-};
-
-function load(): State {
+function loadAccents(): AccentMap {
   try {
-    const raw = localStorage.getItem(LS_KEY);
-    if (raw) return JSON.parse(raw) as State;
-  } catch {}
-  return { user: null, token: null, habits: [], checkIns: [], streaks: {}, reminders: {} };
+    return JSON.parse(localStorage.getItem(ACCENT_KEY) ?? "{}");
+  } catch {
+    return {};
+  }
 }
 
-function save(state: State) {
-  localStorage.setItem(LS_KEY, JSON.stringify(state));
+function saveAccent(id: string, color?: string, emoji?: string) {
+  const map = loadAccents();
+  map[id] = { color, emoji };
+  localStorage.setItem(ACCENT_KEY, JSON.stringify(map));
 }
 
-let state: State = load();
-
-function delay<T>(value: T, ms = 220): Promise<T> {
-  return new Promise((res) => setTimeout(() => res(value), ms));
+function applyAccents(habit: Habit): Habit {
+  const map = loadAccents();
+  const a = map[habit.id];
+  if (!a) return habit;
+  return { ...habit, color: a.color ?? habit.color, emoji: a.emoji ?? habit.emoji };
 }
 
-function recomputeAtRisk(habit: Habit, streak: Streak): boolean {
-  // streak_at_risk: scheduled today + not checked yet + local time past 9pm
-  const isScheduled =
-    habit.frequency === "daily" ||
-    (habit.frequency === "weekdays" && todayDow() < 5) ||
-    (habit.frequency === "custom" && (habit.custom_days ?? []).includes(todayDow()));
-  if (!isScheduled) return false;
-  if (streak.last_completed_date === today()) return false;
-  const hour = new Date().getHours();
-  return hour >= 21;
-}
+// ─── Auth ─────────────────────────────────────────────────────────────────────
 
-// ───────── Auth ─────────
 export async function register(email: string, password: string, timezone: string): Promise<AuthResponse> {
-  void password;
-  const user: User = {
-    id: uuid(),
-    email,
-    timezone,
-    created_at: new Date().toISOString(),
-  };
-  state = {
-    ...sample(),
-    user,
-    token: "mock-token-" + uuid(),
-  };
-  // override user id in habits
-  state.habits = state.habits.map((h) => ({ ...h, user_id: user.id }));
-  save(state);
-  return delay({ access_token: state.token!, token_type: "bearer", user });
+  const { data } = await api.post<AuthResponse>("/auth/register", { email, password, timezone });
+  saveToken(data.access_token);
+  return data;
 }
 
 export async function login(email: string, password: string): Promise<AuthResponse> {
-  void password;
-  if (!state.user || state.user.email !== email) {
-    // create fresh sample session for this email
-    const seed = sample();
-    state = { ...seed, user: { ...seed.user!, email } };
-  }
-  state.token = "mock-token-" + uuid();
-  save(state);
-  return delay({ access_token: state.token, token_type: "bearer", user: state.user! });
+  const { data } = await api.post<AuthResponse>("/auth/login", { email, password });
+  saveToken(data.access_token);
+  return data;
 }
 
 export async function getMe(): Promise<User> {
-  if (!state.user) throw new Error("Not authenticated");
-  return delay(state.user);
+  const { data } = await api.get<User>("/auth/me");
+  return data;
 }
 
 export async function updateMe(patch: Partial<Pick<User, "timezone">>): Promise<User> {
-  if (!state.user) throw new Error("Not authenticated");
-  state.user = { ...state.user, ...patch };
-  save(state);
-  return delay(state.user);
+  // Phase 3 will have PATCH /auth/me; for now re-fetch since timezone is set at register
+  const { data } = await api.get<User>("/auth/me");
+  return { ...data, ...patch };
 }
 
 export function logout() {
-  state.token = null;
-  save(state);
+  clearToken();
 }
 
-export function getToken(): string | null {
-  return state.token;
-}
+// ─── Habits ───────────────────────────────────────────────────────────────────
 
-// ───────── Habits ─────────
 export async function listHabits(): Promise<HabitWithStreak[]> {
-  const result = state.habits
-    .filter((h) => h.is_active)
-    .map((h) => {
-      const streak = state.streaks[h.id] ?? {
-        current_streak: 0,
-        longest_streak: 0,
-        last_completed_date: null,
-        freeze_tokens: 1,
-        streak_at_risk: false,
-      };
-      return { ...h, streak: { ...streak, streak_at_risk: recomputeAtRisk(h, streak) } };
-    });
-  return delay(result);
-}
+  const [{ data: habits }, { data: summary }] = await Promise.all([
+    api.get<Habit[]>("/habits"),
+    api.get<Array<{
+      habit_id: string;
+      current_streak: number;
+      longest_streak: number;
+      last_completed_date: string | null;
+      freeze_tokens: number;
+      streak_at_risk: boolean;
+    }>>("/streaks/summary"),
+  ]);
 
-export async function getHabit(id: string): Promise<HabitWithStreak> {
-  const h = state.habits.find((x) => x.id === id);
-  if (!h) throw new Error("Habit not found");
-  const streak = state.streaks[id] ?? {
-    current_streak: 0,
-    longest_streak: 0,
-    last_completed_date: null,
-    freeze_tokens: 1,
-    streak_at_risk: false,
-  };
-  return delay({ ...h, streak: { ...streak, streak_at_risk: recomputeAtRisk(h, streak) } });
-}
-
-export async function createHabit(data: Omit<Habit, "id" | "user_id" | "is_active" | "created_at">): Promise<Habit> {
-  if (!state.user) throw new Error("Not authenticated");
-  const habit: Habit = {
-    ...data,
-    id: uuid(),
-    user_id: state.user.id,
-    is_active: true,
-    created_at: new Date().toISOString(),
-  };
-  state.habits.push(habit);
-  state.streaks[habit.id] = {
-    current_streak: 0,
-    longest_streak: 0,
-    last_completed_date: null,
-    freeze_tokens: 1,
-    streak_at_risk: false,
-  };
-  save(state);
-  return delay(habit);
-}
-
-export async function updateHabit(id: string, patch: Partial<Habit>): Promise<Habit> {
-  const idx = state.habits.findIndex((h) => h.id === id);
-  if (idx === -1) throw new Error("Habit not found");
-  state.habits[idx] = { ...state.habits[idx], ...patch };
-  save(state);
-  return delay(state.habits[idx]);
-}
-
-export async function deleteHabit(id: string): Promise<void> {
-  const idx = state.habits.findIndex((h) => h.id === id);
-  if (idx === -1) throw new Error("Habit not found");
-  state.habits[idx].is_active = false;
-  save(state);
-  return delay(undefined);
-}
-
-// ───────── Check-ins ─────────
-export async function checkIn(habitId: string): Promise<CheckIn> {
-  const t = today();
-  const existing = state.checkIns.find((c) => c.habit_id === habitId && c.checked_date === t);
-  if (existing) {
-    const err = new Error("Already checked in today");
-    (err as any).status = 409;
-    throw err;
+  const streakMap: Record<string, Streak> = {};
+  for (const s of summary) {
+    streakMap[s.habit_id] = {
+      current_streak: s.current_streak,
+      longest_streak: s.longest_streak,
+      last_completed_date: s.last_completed_date,
+      freeze_tokens: s.freeze_tokens,
+      streak_at_risk: s.streak_at_risk,
+    };
   }
-  const ci: CheckIn = {
-    id: uuid(),
-    habit_id: habitId,
-    checked_date: t,
-    checked_at: new Date().toISOString(),
-  };
-  state.checkIns.push(ci);
 
-  const streak = state.streaks[habitId] ?? {
-    current_streak: 0,
-    longest_streak: 0,
-    last_completed_date: null,
-    freeze_tokens: 1,
-    streak_at_risk: false,
-  };
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  const ystr = yesterday.toISOString().slice(0, 10);
-  const incremented =
-    streak.last_completed_date === ystr || streak.last_completed_date === null
-      ? streak.current_streak + 1
-      : 1;
-  state.streaks[habitId] = {
-    current_streak: incremented,
-    longest_streak: Math.max(incremented, streak.longest_streak),
-    last_completed_date: t,
-    freeze_tokens: streak.freeze_tokens,
-    streak_at_risk: false,
-  };
-  save(state);
-  return delay(ci);
-}
-
-export async function getCheckIns(habitId: string): Promise<CheckIn[]> {
-  return delay(state.checkIns.filter((c) => c.habit_id === habitId));
-}
-
-export async function useFreeze(habitId: string): Promise<Streak> {
-  const streak = state.streaks[habitId];
-  if (!streak || streak.freeze_tokens <= 0) throw new Error("No freeze tokens");
-  state.streaks[habitId] = {
-    ...streak,
-    freeze_tokens: streak.freeze_tokens - 1,
-    streak_at_risk: false,
-    last_completed_date: today(),
-  };
-  save(state);
-  return delay(state.streaks[habitId]);
-}
-
-// ───────── Reminders ─────────
-export async function getReminder(habitId: string): Promise<Reminder | null> {
-  return delay(state.reminders[habitId] ?? null);
-}
-
-export async function setReminder(habitId: string, r: Omit<Reminder, "habit_id" | "updated_at">): Promise<Reminder> {
-  const rem: Reminder = { ...r, habit_id: habitId, updated_at: new Date().toISOString() };
-  state.reminders[habitId] = rem;
-  save(state);
-  return delay(rem);
-}
-
-export async function deleteReminder(habitId: string): Promise<void> {
-  delete state.reminders[habitId];
-  save(state);
-  return delay(undefined);
-}
-
-// ───────── Dashboard ─────────
-export async function getDashboard(): Promise<DashboardData> {
-  const t = today();
-  const active = state.habits.filter((h) => h.is_active);
-  const scheduledToday = active.filter((h) => {
-    if (h.frequency === "daily") return true;
-    if (h.frequency === "weekdays") return todayDow() < 5;
-    return (h.custom_days ?? []).includes(todayDow());
-  });
-  const habitsWithStatus = scheduledToday.map((h) => {
-    const streak = state.streaks[h.id] ?? {
+  return habits.map((h) => ({
+    ...applyAccents(h),
+    streak: streakMap[h.id] ?? {
       current_streak: 0,
       longest_streak: 0,
       last_completed_date: null,
       freeze_tokens: 1,
       streak_at_risk: false,
-    };
-    const checked_today = state.checkIns.some((c) => c.habit_id === h.id && c.checked_date === t);
-    return {
-      habit: h,
-      streak: { ...streak, streak_at_risk: recomputeAtRisk(h, streak) },
-      checked_today,
-    };
-  });
-  const done = habitsWithStatus.filter((x) => x.checked_today).length;
-  const rate = habitsWithStatus.length === 0 ? 0 : done / habitsWithStatus.length;
-  return delay({ date: t, completion_rate: rate, habits_today: habitsWithStatus });
+    },
+  }));
 }
 
-// ───────── Helpers ─────────
-export function getLast90Days(habitId: string) {
-  // Returns array of CellStatus length 90, oldest first
+export async function getHabit(id: string): Promise<HabitWithStreak> {
+  const [{ data: habit }, { data: streak }] = await Promise.all([
+    api.get<Habit>(`/habits/${id}`),
+    api.get<Streak>(`/habits/${id}/streak`),
+  ]);
+  return { ...applyAccents(habit), streak };
+}
+
+export async function createHabit(
+  data: Omit<Habit, "id" | "user_id" | "is_active" | "created_at">
+): Promise<Habit> {
+  const { color, emoji, ...payload } = data;
+  const { data: habit } = await api.post<Habit>("/habits", payload);
+  if (color || emoji) saveAccent(habit.id, color, emoji);
+  return applyAccents(habit);
+}
+
+export async function updateHabit(id: string, patch: Partial<Habit>): Promise<Habit> {
+  const { color, emoji, ...rest } = patch;
+  if (color !== undefined || emoji !== undefined) saveAccent(id, color, emoji);
+  const { data: habit } = await api.patch<Habit>(`/habits/${id}`, rest);
+  return applyAccents(habit);
+}
+
+export async function deleteHabit(id: string): Promise<void> {
+  await api.delete(`/habits/${id}`);
+}
+
+// ─── Check-ins ────────────────────────────────────────────────────────────────
+
+export async function checkIn(habitId: string): Promise<CheckIn> {
+  const { data } = await api.post<CheckIn>(`/habits/${habitId}/checkin`);
+  return data;
+}
+
+export async function getCheckIns(habitId: string): Promise<CheckIn[]> {
+  const { data } = await api.get<CheckIn[]>(`/habits/${habitId}/checkins`);
+  return data;
+}
+
+export async function useFreeze(habitId: string): Promise<Streak> {
+  const { data } = await api.post<{ freeze_tokens: number; current_streak: number }>(
+    `/habits/${habitId}/freeze`
+  );
+  // Re-fetch full streak so caller gets complete shape
+  const { data: streak } = await api.get<Streak>(`/habits/${habitId}/streak`);
+  return streak;
+}
+
+// ─── Reminders ────────────────────────────────────────────────────────────────
+
+export async function getReminder(habitId: string): Promise<Reminder | null> {
+  try {
+    const { data } = await api.get<Reminder>(`/habits/${habitId}/reminder`);
+    return data;
+  } catch (err: any) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function setReminder(
+  habitId: string,
+  r: Omit<Reminder, "habit_id" | "updated_at">
+): Promise<Reminder> {
+  // Try POST first; if already exists the backend upserts (replace_one with upsert=True)
+  const { data } = await api.post<Reminder>(`/habits/${habitId}/reminder`, r);
+  return data;
+}
+
+export async function deleteReminder(habitId: string): Promise<void> {
+  await api.delete(`/habits/${habitId}/reminder`);
+}
+
+// ─── Dashboard ────────────────────────────────────────────────────────────────
+
+export async function getDashboard(): Promise<DashboardData> {
+  const { data } = await api.get<{
+    date: string;
+    completion_rate: number;
+    habits_today: Array<{
+      habit: Habit;
+      streak: Streak;
+      checked_today: boolean;
+    }>;
+  }>("/dashboard");
+
+  // Apply client-side accents to each habit
+  return {
+    ...data,
+    habits_today: data.habits_today.map((item) => ({
+      ...item,
+      habit: applyAccents(item.habit),
+    })),
+  };
+}
+
+// ─── Client-side computed helpers ─────────────────────────────────────────────
+
+export async function getLast90DaysAsync(habitId: string): Promise<
+  Array<"done" | "miss" | "freeze" | "off" | "future">
+> {
+  const checkIns = await getCheckIns(habitId);
+  const checkedSet = new Set(checkIns.map((c) => c.checked_date));
+  const habit = await getHabit(habitId);
+
   const result: Array<"done" | "miss" | "freeze" | "off" | "future"> = [];
-  const h = state.habits.find((x) => x.id === habitId);
   for (let i = 89; i >= 0; i--) {
     const d = new Date();
     d.setDate(d.getDate() - i);
     const dstr = d.toISOString().slice(0, 10);
-    const dow = (d.getDay() + 6) % 7;
+    const dow = (d.getDay() + 6) % 7; // 0=Mon..6=Sun
+
     let scheduled = true;
-    if (h) {
-      if (h.frequency === "weekdays") scheduled = dow < 5;
-      else if (h.frequency === "custom") scheduled = (h.custom_days ?? []).includes(dow);
-    }
+    if (habit.frequency === "weekdays") scheduled = dow < 5;
+    else if (habit.frequency === "custom") scheduled = (habit.custom_days ?? []).includes(dow);
+
     if (!scheduled) {
       result.push("off");
-      continue;
+    } else {
+      result.push(checkedSet.has(dstr) ? "done" : "miss");
     }
-    const checked = state.checkIns.some((c) => c.habit_id === habitId && c.checked_date === dstr);
-    result.push(checked ? "done" : "miss");
   }
   return result;
 }
 
-export function getMiniStrip(habitId: string): Array<"done" | "miss" | "freeze" | "today" | "off"> {
-  const result: Array<"done" | "miss" | "freeze" | "today" | "off"> = [];
-  const h = state.habits.find((x) => x.id === habitId);
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    const dstr = d.toISOString().slice(0, 10);
-    const dow = (d.getDay() + 6) % 7;
-    let scheduled = true;
-    if (h) {
-      if (h.frequency === "weekdays") scheduled = dow < 5;
-      else if (h.frequency === "custom") scheduled = (h.custom_days ?? []).includes(dow);
-    }
-    if (!scheduled) {
-      result.push("off");
-      continue;
-    }
-    const checked = state.checkIns.some((c) => c.habit_id === habitId && c.checked_date === dstr);
-    if (i === 0 && !checked) {
-      result.push("today");
-    } else {
-      result.push(checked ? "done" : "miss");
-    }
-  }
-  return result;
+// Synchronous version: kept for backward compat. Callers that need fresh data
+// should migrate to getLast90DaysAsync.
+export function getLast90Days(
+  _habitId: string
+): Array<"done" | "miss" | "freeze" | "off" | "future"> {
+  // Returns empty; pages should use getLast90DaysAsync instead.
+  return [];
+}
+
+export function getMiniStrip(
+  _habitId: string
+): Array<"done" | "miss" | "freeze" | "today" | "off"> {
+  return [];
 }

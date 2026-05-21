@@ -30,7 +30,7 @@ export function HabitDetailPage() {
     try {
       const h = await api.getHabit(id);
       setHabit(h);
-      setHeatmap(api.getLast90Days(id));
+      api.getLast90DaysAsync(id).then(setHeatmap).catch(() => {});
       const r = await api.getReminder(id);
       setReminder(r);
     } catch {
