@@ -7,6 +7,7 @@ export interface User {
   email: string;
   timezone: string;
   created_at: string;
+  otp_enabled?: boolean;
 }
 
 export interface Habit {
@@ -65,4 +66,18 @@ export interface AuthResponse {
   access_token: string;
   token_type: "bearer";
   user: User;
+}
+
+export interface LoginResponse {
+  requires_2fa: boolean;
+  temp_token?: string;
+  access_token?: string;
+  token_type: "bearer";
+  user?: User;
+}
+
+export interface TwoFactorSetupResponse {
+  qr_code: string;   // base64 PNG
+  secret: string;
+  message: string;
 }

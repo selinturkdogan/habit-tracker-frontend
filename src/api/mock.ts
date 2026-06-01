@@ -9,8 +9,10 @@ import {
   DashboardData,
   Habit,
   HabitWithStreak,
+  LoginResponse,
   Reminder,
   Streak,
+  TwoFactorSetupResponse,
   User,
 } from "./types";
 
@@ -67,10 +69,45 @@ export async function register(email: string, password: string, timezone: string
   return data;
 }
 
+export async function loginRaw(email: string, password: string): Promise<LoginResponse> {
+  const { data } = await api.post<LoginResponse>("/auth/login", { email, password });
+  if (!data.requires_2fa && data.access_token) {
+    saveToken(data.access_token);
+  }
+  return data;
+}
+
+// Legacy wrapper kept for backward compat — throws if 2FA is required
 export async function login(email: string, password: string): Promise<AuthResponse> {
-  const { data } = await api.post<AuthResponse>("/auth/login", { email, password });
+  const res = await loginRaw(email, password);
+  if (res.requires_2fa) {
+    const err = new Error("2fa_required");
+    (err as any).temp_token = res.temp_token;
+    throw err;
+  }
+  return { access_token: res.access_token!, token_type: "bearer", user: res.user! };
+}
+
+export async function validate2fa(tempToken: string, code: string): Promise<AuthResponse> {
+  const { data } = await api.post<AuthResponse>("/auth/2fa/validate", {
+    temp_token: tempToken,
+    code,
+  });
   saveToken(data.access_token);
   return data;
+}
+
+export async function enable2fa(): Promise<TwoFactorSetupResponse> {
+  const { data } = await api.post<TwoFactorSetupResponse>("/auth/2fa/enable");
+  return data;
+}
+
+export async function verifySetup2fa(code: string): Promise<void> {
+  await api.post("/auth/2fa/verify-setup", { code });
+}
+
+export async function disable2fa(code: string): Promise<void> {
+  await api.post("/auth/2fa/disable", { code });
 }
 
 export async function getMe(): Promise<User> {
